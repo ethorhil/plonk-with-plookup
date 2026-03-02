@@ -1,0 +1,12 @@
+[package]
+name = "zk_vm_th"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+plonk_with_plookup = { package = "plonk-rs", path = "vendor/plonk-with-plookup" }
+
+# Keep versions aligned with the proving backend.
+ark-std = { version = "0.4.0", features = ["std"] }
+ark-ff = "0.4.2"
+ark-test-curves = { version = "0.4.0-alpha", default-features = false, features = ["bls12_381_curve"] }

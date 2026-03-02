@@ -1,0 +1,355 @@
+use ark_test_curves::bls12_381::Fr;
+use plonk_with_plookup::prover::prover_algo;
+use plonk_with_plookup::setup::Setup;
+use plonk_with_plookup::verifier::verifier_algo;
+
+#[test]
+#[ignore = "expensive proving path"]
+fn zkvm_demo_proves_and_verifies() {
+    let instance = zk_vm_th::build_demo_instance(3);
+    let mut circuit = instance.circuit;
+    let n = circuit.len();
+    let setup = Setup::process(&mut circuit);
+
+    let proof = prover_algo(
+        instance.witness,
+        instance.public_inputs.clone(),
+        &setup,
+        circuit,
+    );
+
+    verifier_algo(
+        proof.clone(),
+        n,
+        instance.public_inputs.clone(),
+        setup.pub_gate_position.clone(),
+        setup.verifier_prep.clone(),
+        setup.perm_precomp.k,
+    );
+
+    let mut bad_public_inputs = instance.public_inputs;
+    *bad_public_inputs
+        .last_mut()
+        .expect("expected at least one public input") += Fr::from(1);
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        verifier_algo(
+            proof,
+            n,
+            bad_public_inputs,
+            setup.pub_gate_position.clone(),
+            setup.verifier_prep.clone(),
+            setup.perm_precomp.k,
+        );
+    }));
+    assert!(
+        result.is_err(),
+        "verifier unexpectedly accepted wrong public inputs"
+    );
+}
+
+#[test]
+#[ignore = "expensive proving path"]
+#[should_panic]
+fn zkvm_demo_rejects_corrupted_witness() {
+    let mut instance = zk_vm_th::build_demo_instance(3);
+
+    // Corrupt an intermediate register value (trace tampering), not just the final output check.
+    let target_wire = "r2_s2";
+    let wires = instance.circuit.get_wires();
+    let idx = wires
+        .iter()
+        .position(|w| *w == target_wire)
+        .expect("wire not found in circuit");
+    instance.witness[idx] += Fr::from(1);
+
+    zk_vm_th::prove_and_verify(instance.circuit, instance.witness, instance.public_inputs);
+}
+
+#[test]
+fn zkvm_demo_sanity_checks() {
+    let instance = zk_vm_th::build_demo_instance(3);
+    assert!(instance.n.is_power_of_two());
+    assert_eq!(instance.circuit.len(), instance.n);
+    assert_eq!(instance.circuit.table.len(), instance.n);
+}
+
+#[test]
+#[ignore = "expensive proving path"]
+fn zkvm_universal_circuit_accepts_different_program_with_same_setup() {
+    let instance1 = zk_vm_th::build_demo_instance(3);
+    let mut circuit1 = instance1.circuit;
+    let n = circuit1.len();
+    let setup = Setup::process(&mut circuit1);
+
+    let proof1 = prover_algo(
+        instance1.witness,
+        instance1.public_inputs.clone(),
+        &setup,
+        circuit1,
+    );
+    verifier_algo(
+        proof1,
+        n,
+        instance1.public_inputs,
+        setup.pub_gate_position.clone(),
+        setup.verifier_prep.clone(),
+        setup.perm_precomp.k,
+    );
+
+    let program2 = zk_vm_th::complex_program();
+    let instance2 = zk_vm_th::build_instance(&program2, 3, 20);
+    let mut circuit2 = instance2.circuit;
+    circuit2.get_mut_table().generate_table_polys();
+
+    let proof2 = prover_algo(
+        instance2.witness,
+        instance2.public_inputs.clone(),
+        &setup,
+        circuit2,
+    );
+    verifier_algo(
+        proof2,
+        n,
+        instance2.public_inputs,
+        setup.pub_gate_position.clone(),
+        setup.verifier_prep.clone(),
+        setup.perm_precomp.k,
+    );
+}
+
+#[test]
+#[ignore = "expensive proving path"]
+fn zkvm_complex_program_proves_and_verifies() {
+    let program = zk_vm_th::complex_program();
+    let instance = zk_vm_th::build_instance(&program, 3, 20);
+    zk_vm_th::prove_and_verify(instance.circuit, instance.witness, instance.public_inputs);
+}
+
+#[test]
+#[ignore = "expensive proving path"]
+fn zkvm_branching_program_proves_zero_path() {
+    let program = zk_vm_th::branching_program();
+    let instance = zk_vm_th::build_instance(&program, 0, 0);
+    zk_vm_th::prove_and_verify(instance.circuit, instance.witness, instance.public_inputs);
+}
+
+#[test]
+#[ignore = "expensive proving path"]
+fn zkvm_branching_program_proves_nonzero_path() {
+    let program = zk_vm_th::branching_program();
+    let instance = zk_vm_th::build_instance(&program, 7, 1);
+    zk_vm_th::prove_and_verify(instance.circuit, instance.witness, instance.public_inputs);
+}
+
+#[test]
+fn zkvm_public_inputs_match_program_encoding() {
+    let program = zk_vm_th::complex_program();
+    let instance = zk_vm_th::build_instance(&program, 3, 20);
+
+    assert_eq!(
+        instance.public_inputs.len(),
+        instance.circuit.pub_gate_position.len()
+    );
+
+    let expected: Vec<Fr> = vec![
+        // step 0: Add dst=2 src0=0 src1=1
+        Fr::from(0),
+        Fr::from(2),
+        Fr::from(0),
+        Fr::from(1),
+        // step 1: Add dst=3 src0=2 src1=1
+        Fr::from(0),
+        Fr::from(3),
+        Fr::from(2),
+        Fr::from(1),
+        // step 2: Mul dst=2 src0=2 src1=3
+        Fr::from(1),
+        Fr::from(2),
+        Fr::from(2),
+        Fr::from(3),
+        // step 3: Nop dst=0 src0=0 src1=0
+        Fr::from(2),
+        Fr::from(0),
+        Fr::from(0),
+        Fr::from(0),
+        // expected final r2
+        Fr::from(20),
+    ];
+
+    assert_eq!(instance.public_inputs, expected);
+}
+
+#[test]
+fn zkvm_circuit_shape_is_constant_across_programs() {
+    let a = zk_vm_th::build_demo_instance(3);
+    let b_program = zk_vm_th::complex_program();
+    let b = zk_vm_th::build_instance(&b_program, 3, 20);
+
+    assert_eq!(a.n, b.n);
+    assert_eq!(a.circuit.len(), b.circuit.len());
+    assert_eq!(
+        a.circuit.pub_gate_position.len(),
+        b.circuit.pub_gate_position.len()
+    );
+}
+
+#[test]
+fn zkvm_complex_program_builds() {
+    let program = zk_vm_th::complex_program();
+    let instance = zk_vm_th::build_instance(&program, 3, 20);
+    assert!(instance.n.is_power_of_two());
+    assert_eq!(instance.circuit.len(), instance.n);
+}
+
+#[test]
+fn zkvm_branching_program_builds_for_both_paths() {
+    let program = zk_vm_th::branching_program();
+
+    let zero_path = zk_vm_th::build_instance(&program, 0, 0);
+    assert!(zero_path.n.is_power_of_two());
+
+    let non_zero_path = zk_vm_th::build_instance(&program, 7, 1);
+    assert_eq!(zero_path.n, non_zero_path.n);
+}
+
+#[test]
+fn zkvm_new_opcodes_program_builds() {
+    let program: zk_vm_th::Program = [
+        zk_vm_th::Instr {
+            op: zk_vm_th::Op::LoadImm,
+            dst: 2,
+            src0: 0,
+            src1: 5,
+        },
+        zk_vm_th::Instr {
+            op: zk_vm_th::Op::Mov,
+            dst: 3,
+            src0: 2,
+            src1: 0,
+        },
+        zk_vm_th::Instr {
+            op: zk_vm_th::Op::AssertEq,
+            dst: 0,
+            src0: 3,
+            src1: 2,
+        },
+        zk_vm_th::Instr {
+            op: zk_vm_th::Op::Jmp,
+            dst: 3,
+            src0: 0,
+            src1: 0,
+        },
+    ];
+
+    let instance = zk_vm_th::build_instance(&program, 0, 5);
+    assert!(instance.n.is_power_of_two());
+    assert_eq!(instance.circuit.len(), instance.n);
+}
+
+#[test]
+#[ignore = "expensive proving path"]
+fn zkvm_new_opcodes_program_proves_and_verifies() {
+    let program: zk_vm_th::Program = [
+        zk_vm_th::Instr {
+            op: zk_vm_th::Op::LoadImm,
+            dst: 2,
+            src0: 0,
+            src1: 5,
+        },
+        zk_vm_th::Instr {
+            op: zk_vm_th::Op::Mov,
+            dst: 3,
+            src0: 2,
+            src1: 0,
+        },
+        zk_vm_th::Instr {
+            op: zk_vm_th::Op::AssertEq,
+            dst: 0,
+            src0: 3,
+            src1: 2,
+        },
+        zk_vm_th::Instr {
+            op: zk_vm_th::Op::Jmp,
+            dst: 3,
+            src0: 0,
+            src1: 0,
+        },
+    ];
+
+    let instance = zk_vm_th::build_instance(&program, 0, 5);
+    zk_vm_th::prove_and_verify(instance.circuit, instance.witness, instance.public_inputs);
+}
+
+#[test]
+#[should_panic]
+fn zkvm_assert_eq_opcode_panics_on_mismatch() {
+    let program: zk_vm_th::Program = [
+        zk_vm_th::Instr {
+            op: zk_vm_th::Op::LoadImm,
+            dst: 2,
+            src0: 0,
+            src1: 5,
+        },
+        zk_vm_th::Instr {
+            op: zk_vm_th::Op::Mov,
+            dst: 3,
+            src0: 1,
+            src1: 0,
+        },
+        zk_vm_th::Instr {
+            op: zk_vm_th::Op::AssertEq,
+            dst: 0,
+            src0: 3,
+            src1: 2,
+        },
+        zk_vm_th::Instr {
+            op: zk_vm_th::Op::Nop,
+            dst: 0,
+            src0: 0,
+            src1: 0,
+        },
+    ];
+
+    let _ = zk_vm_th::build_instance(&program, 0, 5);
+}
+
+#[test]
+#[should_panic]
+fn zkvm_branching_program_rejects_wrong_expected_output() {
+    let program = zk_vm_th::branching_program();
+    let _ = zk_vm_th::build_instance(&program, 7, 0);
+}
+
+#[test]
+#[should_panic]
+fn zkvm_rejects_invalid_register_index() {
+    let program: zk_vm_th::Program = [
+        zk_vm_th::Instr {
+            op: zk_vm_th::Op::Add,
+            dst: 4,
+            src0: 0,
+            src1: 1,
+        },
+        zk_vm_th::Instr {
+            op: zk_vm_th::Op::Nop,
+            dst: 0,
+            src0: 0,
+            src1: 0,
+        },
+        zk_vm_th::Instr {
+            op: zk_vm_th::Op::Nop,
+            dst: 0,
+            src0: 0,
+            src1: 0,
+        },
+        zk_vm_th::Instr {
+            op: zk_vm_th::Op::Nop,
+            dst: 0,
+            src0: 0,
+            src1: 0,
+        },
+    ];
+
+    let _ = zk_vm_th::build_instance(&program, 3, 0);
+}
