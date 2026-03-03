@@ -5,6 +5,7 @@ use super::constraints::{
 };
 use super::labels::{leak, make_halt_labels, make_mem_labels, make_pc_labels, make_reg_labels};
 use super::plonk_builder::PlonkBuilder;
+use crate::profile::ScopedTimer;
 use crate::vm::{
     execute, mem_address_index, op_is_jump, op_is_memory, op_uses_src1_register,
     op_writes_register, src1_register_index, usize_to_i32, validate_program, ExecutionTrace, Instr,
@@ -69,6 +70,7 @@ fn build_zkvm_instance_with_mode(
     max_steps: usize,
     mode: StatementMode,
 ) -> BuiltZkvm {
+    let _timer = ScopedTimer::new("build.compile");
     validate_program(program);
     let program_len = program.len();
     assert!(max_steps > 0, "max_steps must be positive");
@@ -97,7 +99,10 @@ fn build_zkvm_instance_with_mode(
         );
     }
 
-    let trace = execute(program, witness_x_fr, max_steps);
+    let trace = {
+        let _timer = ScopedTimer::new("build.execute_trace");
+        execute(program, witness_x_fr, max_steps)
+    };
     assert_eq!(trace.regs.len(), max_steps + 1);
     assert_eq!(trace.pcs.len(), max_steps + 1);
     assert_eq!(trace.mems.len(), max_steps + 1);
@@ -150,19 +155,22 @@ fn build_zkvm_instance_with_mode(
         builder.const_i32(pc_labels[0][pc_slot], if pc_slot == 0 { 1 } else { 0 });
     }
 
-    for step in 0..max_steps {
-        process_step(
-            &mut builder,
-            step,
-            program,
-            &trace,
-            &program_public,
-            &const_labels,
-            &reg_labels,
-            &pc_labels,
-            &mem_labels,
-            &halt_labels,
-        );
+    {
+        let _timer = ScopedTimer::new("build.synthesize_constraints");
+        for step in 0..max_steps {
+            process_step(
+                &mut builder,
+                step,
+                program,
+                &trace,
+                &program_public,
+                &const_labels,
+                &reg_labels,
+                &pc_labels,
+                &mem_labels,
+                &halt_labels,
+            );
+        }
     }
 
     if let Some(public_x) = public_x_i32 {
@@ -216,7 +224,10 @@ fn build_zkvm_instance_with_mode(
     }
 
     let n = builder.circuit.len();
-    populate_lookup_table(&mut builder.circuit, program, n);
+    {
+        let _timer = ScopedTimer::new("build.populate_lookup_table");
+        populate_lookup_table(&mut builder.circuit, program, n);
+    }
 
     let mut witness = Vec::with_capacity(3 * n);
     witness.extend_from_slice(&builder.witness_a);

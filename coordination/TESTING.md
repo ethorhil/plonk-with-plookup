@@ -84,3 +84,39 @@ Current status versus rollout gate:
 
 - lookup path is stable and passes correctness parity
 - performance gate is **not yet met** (`>10%` slowdown in tested medium proving cases)
+
+## Profiling (Optional Branch)
+
+`vm-profile` adds diagnostic timing lines in machine-parseable format:
+
+- `PROFILE|component=<label>|ms=<elapsed>`
+
+No profiling output is emitted unless the feature is enabled.
+
+Quick compile checks:
+
+```bash
+cargo test --no-run
+cargo test --no-run --features vm-profile
+cargo test --no-run --features "vm-legacy-no-lookups vm-profile"
+```
+
+Profiled medium compare runner (both lookup default and fallback):
+
+```bash
+./scripts/profile_medium_compare.sh
+```
+
+Targeted single-test runs:
+
+```bash
+cargo test dsl_smoke_proves_minimal_program --features vm-profile -- --ignored --nocapture
+cargo test dsl_smoke_proves_minimal_program --features "vm-legacy-no-lookups vm-profile" -- --ignored --nocapture
+```
+
+The runner writes logs and a markdown breakdown to:
+
+- `coordination/perf/<timestamp>/logs/*.log`
+- `coordination/perf/<timestamp>/profile_breakdown.md`
+
+Caveat: profiling instrumentation adds overhead; use it for phase attribution and hotspot ranking, not absolute benchmark numbers.

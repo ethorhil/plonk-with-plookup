@@ -5,6 +5,7 @@ edition = "2021"
 
 [features]
 vm-legacy-no-lookups = []
+vm-profile = ["plonk_with_plookup/vm-profile"]
 
 [dependencies]
 plonk_with_plookup = { package = "plonk-rs", path = "vendor/plonk-with-plookup" }

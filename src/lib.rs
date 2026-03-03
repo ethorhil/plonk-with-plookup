@@ -3,9 +3,11 @@ use plonk_with_plookup::circuit::Circuit;
 use plonk_with_plookup::prover::prover_algo;
 use plonk_with_plookup::setup::Setup;
 use plonk_with_plookup::verifier::verifier_algo;
+use profile::ScopedTimer;
 
 mod circuit;
 mod dsl;
+mod profile;
 mod vm;
 
 pub use dsl::{parse_program, DslError};
@@ -45,6 +47,7 @@ pub fn build_instance_with_steps(
     expected_r2: i32,
     max_steps: usize,
 ) -> BuiltZkvm {
+    let _timer = ScopedTimer::new("build.instance.legacy");
     circuit::compile::build_zkvm_instance(program, x, expected_r2, max_steps)
 }
 
@@ -54,6 +57,7 @@ pub fn build_instance_with_steps_v2(
     public: VmPublicIo,
     max_steps: usize,
 ) -> BuiltZkvm {
+    let _timer = ScopedTimer::new("build.instance.v2");
     circuit::compile::build_zkvm_instance_v2(program, witness_x, public, max_steps)
 }
 
@@ -105,15 +109,25 @@ pub fn prove_and_verify_demo(x: i64) {
 }
 
 pub fn prove_and_verify(mut circuit: Circuit<'static>, witness: Vec<Fr>, public_inputs: Vec<Fr>) {
+    let _total_timer = ScopedTimer::new("prove_and_verify.total");
     let n = circuit.len();
-    let setup = Setup::process(&mut circuit);
-    let proof = prover_algo(witness, public_inputs.clone(), &setup, circuit);
-    verifier_algo(
-        proof,
-        n,
-        public_inputs,
-        setup.pub_gate_position,
-        setup.verifier_prep,
-        setup.perm_precomp.k,
-    );
+    let setup = {
+        let _timer = ScopedTimer::new("zkvm.setup.process");
+        Setup::process(&mut circuit)
+    };
+    let proof = {
+        let _timer = ScopedTimer::new("zkvm.prover.total");
+        prover_algo(witness, public_inputs.clone(), &setup, circuit)
+    };
+    {
+        let _timer = ScopedTimer::new("zkvm.verifier.core");
+        verifier_algo(
+            proof,
+            n,
+            public_inputs,
+            setup.pub_gate_position,
+            setup.verifier_prep,
+            setup.perm_precomp.k,
+        );
+    }
 }
