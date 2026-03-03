@@ -899,58 +899,6 @@ fn constrain_fetch_decode(
     );
 
     if LOOKUPS_ENABLED {
-        builder.lookup_empty(
-            "zero",
-            Fr::from(TAG_OPCODE),
-            fetched_op.0,
-            fetched_op.1,
-            "zero",
-            Fr::from(0),
-        );
-
-        builder.lookup_empty(
-            "one",
-            Fr::from(TAG_REG),
-            fetched_src0.0,
-            fetched_src0.1,
-            "zero",
-            Fr::from(0),
-        );
-
-        let blended_dst = blend_lookup_query_with_gate(
-            builder,
-            step,
-            "dst_lookup",
-            fetched_dst,
-            (write_enable_label, write_enable),
-            ("zero", Fr::from(0)),
-        );
-        builder.lookup_empty(
-            "one",
-            Fr::from(TAG_REG),
-            blended_dst.0,
-            blended_dst.1,
-            "zero",
-            Fr::from(0),
-        );
-
-        let blended_src1 = blend_lookup_query_with_gate(
-            builder,
-            step,
-            "src1_lookup",
-            fetched_src1,
-            (src1_reg_use_label, src1_reg_use),
-            ("zero", Fr::from(0)),
-        );
-        builder.lookup_empty(
-            "one",
-            Fr::from(TAG_REG),
-            blended_src1.0,
-            blended_src1.1,
-            "zero",
-            Fr::from(0),
-        );
-
         let (pc_num_label, pc_num) = encode_bits_n(
             builder,
             step,
