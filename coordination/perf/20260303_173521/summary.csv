@@ -1,0 +1,4 @@
+test_name,default_seconds,fallback_seconds,delta_percent,status
+dsl_smoke_proves_minimal_program,276.5800,1279.9000,-78.3905,faster_default
+dsl_v2_non_halting_allowed_when_must_halt_false,131.8100,102.5500,28.5324,slower_default
+dsl_v2_halt_minimal_program_proves_and_verifies,125.0100,102.7900,21.6169,slower_default

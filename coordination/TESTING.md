@@ -26,6 +26,30 @@ cargo test dsl_v2_non_halting_allowed_when_must_halt_false -- --ignored
 cargo test --features vm-legacy-no-lookups dsl_v2_non_halting_allowed_when_must_halt_false -- --ignored
 ```
 
+### Tier 2 Perf Matrix Harness
+
+Use the harness to run a fixed medium-test matrix in both modes and generate machine-readable summaries:
+
+```bash
+bash scripts/perf_medium_matrix.sh
+```
+
+Optional controls:
+
+- `RUNS` (default `1`) to repeat each mode/test pair and average timings.
+- `OUT_DIR` to override the default timestamped output location.
+
+Generated artifacts are written to `coordination/perf/<timestamp>/` (or `OUT_DIR`):
+
+- `raw/`: one log per run/mode/test, including `/usr/bin/time -p` output.
+- `summary.csv`: per-test aggregated metrics (`test_name`, `default_seconds`, `fallback_seconds`, `delta_percent`, `status`).
+- `summary.md`: readable table plus automatic rollout gate verdict.
+
+Rollout gate check used by `summary.md`:
+
+- No medium test is slower than `+10%` in default mode.
+- At least one medium test is `>=5%` faster in default mode.
+
 Optional negative proving smoke:
 
 ```bash
@@ -51,9 +75,9 @@ Environment snapshot:
 
 Observed medium proving examples (lookup default vs fallback):
 
-- `dsl_smoke_proves_minimal_program`: `121.37s` vs `103.58s` (`+17.2%` slower in default)
-- `dsl_v2_non_halting_allowed_when_must_halt_false`: `120.63s` vs `101.02s` (`+19.4%` slower in default)
-- `dsl_v2_halt_minimal_program_proves_and_verifies`: `116.57s` vs `97.24s` (`+19.9%` slower in default)
+- `dsl_smoke_proves_minimal_program`: `134.45s` vs `116.06s` (`+15.8%` slower in default)
+- `dsl_v2_non_halting_allowed_when_must_halt_false`: `125.65s` vs `103.50s` (`+21.4%` slower in default)
+- `dsl_v2_halt_minimal_program_proves_and_verifies`: `123.74s` vs `107.96s` (`+14.6%` slower in default)
 - `dsl_v2_halting_program_proves_and_verifies` (original longer HALT fixture): exceeded local budget (`>15 min`) before manual stop
 
 Current status versus rollout gate:

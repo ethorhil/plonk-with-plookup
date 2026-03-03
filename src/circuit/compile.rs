@@ -15,11 +15,10 @@ use ark_ff::Field;
 use ark_test_curves::bls12_381::Fr;
 
 const LOOKUPS_ENABLED: bool = !cfg!(feature = "vm-legacy-no-lookups");
-const TAG_OPCODE: i32 = 10_000;
-const TAG_REG: i32 = 10_001;
-const TAG_ADDR: i32 = 10_002;
-const TAG_INSTR1_BASE: i32 = 20_000;
-const TAG_INSTR2_BASE: i32 = 40_000;
+const TAG_OPCODE: i32 = 0;
+const TAG_REG: i32 = 1;
+const TAG_ADDR: i32 = 2;
+const TAG_INSTR_OFFSET: i32 = 3;
 
 pub(crate) enum StatementMode {
     LegacyExpectedR2 {
@@ -30,17 +29,6 @@ pub(crate) enum StatementMode {
         expected_r2: i32,
         must_halt: bool,
     },
-}
-
-#[derive(Clone)]
-struct LookupTags {
-    opcode: (&'static str, Fr),
-    reg: (&'static str, Fr),
-    addr: (&'static str, Fr),
-    instr1_labels: Vec<&'static str>,
-    instr1_values: Vec<Fr>,
-    instr2_labels: Vec<&'static str>,
-    instr2_values: Vec<Fr>,
 }
 
 pub(crate) fn build_zkvm_instance(
@@ -130,15 +118,10 @@ fn build_zkvm_instance_with_mode(
     let mut builder = PlonkBuilder::new();
 
     let max_index_const = usize::max(
-        usize::max(program_len.saturating_sub(1), MEM_SIZE.saturating_sub(1)),
+        usize::max(program_len, MEM_SIZE.saturating_sub(1)),
         OP_COUNT.saturating_sub(1),
     );
     let const_labels = add_constants(&mut builder, max_index_const);
-    let lookup_tags = if LOOKUPS_ENABLED {
-        Some(add_lookup_tags(&mut builder, program_len))
-    } else {
-        None
-    };
 
     let program_public = add_program_public_inputs(&mut builder, program);
     let pi_r0_label: &'static str = "pi_r0";
@@ -179,7 +162,6 @@ fn build_zkvm_instance_with_mode(
             &pc_labels,
             &mem_labels,
             &halt_labels,
-            lookup_tags.as_ref(),
         );
     }
 
@@ -267,7 +249,6 @@ fn process_step(
     pc_labels: &[Vec<&'static str>],
     mem_labels: &[[&'static str; MEM_SIZE]],
     halt_labels: &[&'static str],
-    lookup_tags: Option<&LookupTags>,
 ) {
     let regs_old = trace.regs[step];
     let regs_next_expected = trace.regs[step + 1];
@@ -311,7 +292,6 @@ fn process_step(
         program_public,
         const_labels,
         &pc_labels[step],
-        lookup_tags,
     );
     let operands = select_operands(
         builder,
@@ -322,7 +302,6 @@ fn process_step(
         mem_labels[step],
         mem_old,
         const_labels,
-        lookup_tags,
     );
     let computation = compose_results_and_checks(builder, step, &decoded, operands, active);
 
@@ -406,46 +385,19 @@ fn add_constants(builder: &mut PlonkBuilder, max_index_const: usize) -> Vec<&'st
     const_labels
 }
 
-fn add_lookup_tags(builder: &mut PlonkBuilder, program_len: usize) -> LookupTags {
-    let opcode_label = "lookup_tag_opcode";
-    let reg_label = "lookup_tag_reg";
-    let addr_label = "lookup_tag_addr";
-    builder.const_i32(opcode_label, TAG_OPCODE);
-    builder.const_i32(reg_label, TAG_REG);
-    builder.const_i32(addr_label, TAG_ADDR);
-
-    let mut instr1_labels = Vec::with_capacity(program_len);
-    let mut instr1_values = Vec::with_capacity(program_len);
-    let mut instr2_labels = Vec::with_capacity(program_len);
-    let mut instr2_values = Vec::with_capacity(program_len);
-
-    for pc in 0..program_len {
-        let tag1 = tag_with_pc(TAG_INSTR1_BASE, pc);
-        let tag2 = tag_with_pc(TAG_INSTR2_BASE, pc);
-        let label1 = leak(format!("lookup_tag_instr1_{pc}"));
-        let label2 = leak(format!("lookup_tag_instr2_{pc}"));
-        builder.const_i32(label1, tag1);
-        builder.const_i32(label2, tag2);
-        instr1_labels.push(label1);
-        instr1_values.push(Fr::from(tag1));
-        instr2_labels.push(label2);
-        instr2_values.push(Fr::from(tag2));
-    }
-
-    LookupTags {
-        opcode: (opcode_label, Fr::from(TAG_OPCODE)),
-        reg: (reg_label, Fr::from(TAG_REG)),
-        addr: (addr_label, Fr::from(TAG_ADDR)),
-        instr1_labels,
-        instr1_values,
-        instr2_labels,
-        instr2_values,
-    }
+fn instr_lookup_x1(pc: usize) -> i32 {
+    TAG_INSTR_OFFSET
+        .checked_add(usize_to_i32(pc, "program counter must fit i32"))
+        .expect("instruction lookup x1 overflow")
 }
 
-fn tag_with_pc(base: i32, pc: usize) -> i32 {
-    let pc_i32 = usize_to_i32(pc, "program counter must fit i32");
-    base.checked_add(pc_i32).expect("lookup tag overflow")
+fn instr_lookup_x2(pc: usize, program_len: usize) -> i32 {
+    instr_lookup_x1(pc)
+        .checked_add(usize_to_i32(
+            program_len,
+            "program length must fit i32 for lookup encoding",
+        ))
+        .expect("instruction lookup x2 overflow")
 }
 
 fn populate_lookup_table(
@@ -477,6 +429,7 @@ fn populate_lookup_table(
             );
         }
 
+        let program_len = program.len();
         for (pc, instr) in program.iter().copied().enumerate() {
             let dst_i32 = usize_to_i32(instr.dst, "dst must fit i32");
             let src0_i32 = usize_to_i32(instr.src0, "src0 must fit i32");
@@ -488,12 +441,12 @@ fn populate_lookup_table(
                 )
                 .expect("pack addition overflow");
             table.insert(
-                Fr::from(tag_with_pc(TAG_INSTR1_BASE, pc)),
+                Fr::from(instr_lookup_x1(pc)),
                 Fr::from(instr.op.code()),
                 Fr::from(pack_dst_src0),
             );
             table.insert(
-                Fr::from(tag_with_pc(TAG_INSTR2_BASE, pc)),
+                Fr::from(instr_lookup_x2(pc, program_len)),
                 Fr::from(pack_dst_src0),
                 Fr::from(instr.src1),
             );
@@ -674,7 +627,6 @@ fn constrain_fetch_decode(
     program_public: &ProgramPublicInputs,
     const_labels: &[&'static str],
     pc_labels_step: &[&'static str],
-    lookup_tags: Option<&LookupTags>,
 ) -> DecodedStep {
     let pc_bits = one_hot_n_with_labels(pc_labels_step, pc_idx);
     enforce_sum_one_n(
@@ -935,10 +887,10 @@ fn constrain_fetch_decode(
         const_labels,
     );
 
-    if let Some(tags) = lookup_tags {
+    if LOOKUPS_ENABLED {
         builder.lookup_empty(
-            tags.opcode.0,
-            tags.opcode.1,
+            "zero",
+            Fr::from(TAG_OPCODE),
             fetched_op.0,
             fetched_op.1,
             "zero",
@@ -946,8 +898,8 @@ fn constrain_fetch_decode(
         );
 
         builder.lookup_empty(
-            tags.reg.0,
-            tags.reg.1,
+            "one",
+            Fr::from(TAG_REG),
             fetched_src0.0,
             fetched_src0.1,
             "zero",
@@ -963,8 +915,8 @@ fn constrain_fetch_decode(
             ("zero", Fr::from(0)),
         );
         builder.lookup_empty(
-            tags.reg.0,
-            tags.reg.1,
+            "one",
+            Fr::from(TAG_REG),
             blended_dst.0,
             blended_dst.1,
             "zero",
@@ -980,29 +932,35 @@ fn constrain_fetch_decode(
             ("zero", Fr::from(0)),
         );
         builder.lookup_empty(
-            tags.reg.0,
-            tags.reg.1,
+            "one",
+            Fr::from(TAG_REG),
             blended_src1.0,
             blended_src1.1,
             "zero",
             Fr::from(0),
         );
 
-        let instr1_tag = select_n(
+        let (pc_num_label, pc_num) = encode_bits_n(
             builder,
             step,
-            "lookup_instr1_tag",
+            "lookup_pc",
             &pc_bits,
-            &tags.instr1_labels,
-            &tags.instr1_values,
+            const_labels,
+            leak(format!("lookup_pc_s{step}")),
         );
-        let instr2_tag = select_n(
-            builder,
-            step,
-            "lookup_instr2_tag",
-            &pc_bits,
-            &tags.instr2_labels,
-            &tags.instr2_values,
+        let pc_instr_x1 = builder.add(
+            pc_num_label,
+            pc_num,
+            "three",
+            Fr::from(TAG_INSTR_OFFSET),
+            leak(format!("lookup_pc_instr1_x_s{step}")),
+        );
+        let pc_instr_x2 = builder.add(
+            leak(format!("lookup_pc_instr1_x_s{step}")),
+            pc_instr_x1,
+            const_labels[program_len],
+            Fr::from(usize_to_i32(program_len, "program length must fit i32")),
+            leak(format!("lookup_pc_instr2_x_s{step}")),
         );
         let src0_x_reg_count = builder.mul(
             fetched_src0.0,
@@ -1019,16 +977,16 @@ fn constrain_fetch_decode(
             leak(format!("lookup_pack_dst_src0_s{step}")),
         );
         builder.lookup_empty(
-            instr1_tag.0,
-            instr1_tag.1,
+            leak(format!("lookup_pc_instr1_x_s{step}")),
+            pc_instr_x1,
             fetched_op.0,
             fetched_op.1,
             leak(format!("lookup_pack_dst_src0_s{step}")),
             pack_dst_src0,
         );
         builder.lookup_empty(
-            instr2_tag.0,
-            instr2_tag.1,
+            leak(format!("lookup_pc_instr2_x_s{step}")),
+            pc_instr_x2,
             leak(format!("lookup_pack_dst_src0_s{step}")),
             pack_dst_src0,
             fetched_src1.0,
@@ -1067,7 +1025,6 @@ fn select_operands(
     mem_labels_step: [&'static str; MEM_SIZE],
     mem_old: [Fr; MEM_SIZE],
     const_labels: &[&'static str],
-    lookup_tags: Option<&LookupTags>,
 ) -> SelectedOperands {
     let src0_val = select_4(
         builder,
@@ -1096,7 +1053,7 @@ fn select_operands(
         decoded.mem_op.1,
         const_labels,
     );
-    if let Some(tags) = lookup_tags {
+    if LOOKUPS_ENABLED {
         let blended_addr = blend_lookup_query_with_gate(
             builder,
             step,
@@ -1106,8 +1063,8 @@ fn select_operands(
             ("zero", Fr::from(0)),
         );
         builder.lookup_empty(
-            tags.addr.0,
-            tags.addr.1,
+            "two",
+            Fr::from(TAG_ADDR),
             blended_addr.0,
             blended_addr.1,
             "zero",

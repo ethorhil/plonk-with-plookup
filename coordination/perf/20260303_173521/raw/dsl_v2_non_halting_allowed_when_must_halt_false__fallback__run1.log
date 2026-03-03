@@ -1,0 +1,38 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.03s
+warning: the following packages contain code that will be rejected by a future version of Rust: ark-test-curves v0.4.2
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 2`
+     Running unittests src/lib.rs (target/debug/deps/zk_vm_th-dd3022962273a356)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/demo.rs (target/debug/deps/demo-577342b12fe62eab)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/backend_smoke.rs (target/debug/deps/backend_smoke-5d19f0d43f6aed0c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/dsl.rs (target/debug/deps/dsl-211d3a5311a793bf)
+
+running 1 test
+test dsl_v2_non_halting_allowed_when_must_halt_false has been running for over 60 seconds
+test dsl_v2_non_halting_allowed_when_must_halt_false ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 25 filtered out; finished in 102.45s
+
+     Running tests/zkvm_demo.rs (target/debug/deps/zkvm_demo-60725fa7c719a419)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.00s
+
+real 102.55
+user 100.25
+sys 0.96

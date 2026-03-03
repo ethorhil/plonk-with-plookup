@@ -280,6 +280,18 @@ fn zkvm_lookup_default_parity_matches_feature_flag() {
     assert_eq!(has_lookup_rows(&complex), lookups_enabled());
 }
 
+#[cfg(not(feature = "vm-legacy-no-lookups"))]
+#[test]
+fn zkvm_lookup_row_budget_regression_guard() {
+    let demo = zk_vm_th::build_demo_instance(3);
+    let ram_program = ram_program();
+    let ram = zk_vm_th::build_instance_with_steps(&ram_program, 3, 8, 7);
+
+    // Baseline after runtime PC-index lookup encoding (March 3, 2026).
+    assert_eq!(demo.n, 2048);
+    assert_eq!(ram.n, 4096);
+}
+
 #[test]
 fn zkvm_v2_public_inputs_include_r0_output_and_must_halt() {
     let program = halt_program();

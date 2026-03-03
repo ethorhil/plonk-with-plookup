@@ -1,0 +1,14 @@
+   Compiling zk_vm_th v0.1.0 (/Users/thore-work/Desktop/codex-projects/zk_vm_th)
+error[E0425]: cannot find value `lookup_tags` in this scope
+    --> src/circuit/compile.rs:1056:25
+     |
+1056 |     if let Some(tags) = lookup_tags {
+     |                         ^^^^^^^^^^^ not found in this scope
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `zk_vm_th` (lib test) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `zk_vm_th` (lib) due to 1 previous error
+real 0.91
+user 0.30
+sys 0.26

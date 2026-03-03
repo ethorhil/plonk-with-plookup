@@ -414,16 +414,20 @@ fn dsl_lookup_table_domain_rows_match_mode() {
     if lookups_enabled() {
         let table = &instance.circuit.table;
         assert!(
-            table.x.contains(&Fr::from(10_000)),
+            table.x.contains(&Fr::from(0)),
             "missing opcode lookup tag row"
         );
         assert!(
-            table.x.contains(&Fr::from(10_001)),
+            table.x.contains(&Fr::from(1)),
             "missing register lookup tag row"
         );
         assert!(
-            table.x.contains(&Fr::from(10_002)),
+            table.x.contains(&Fr::from(2)),
             "missing address lookup tag row"
+        );
+        assert!(
+            table.x.iter().any(|value| *value >= Fr::from(3)),
+            "missing instruction-shape lookup rows"
         );
     } else {
         assert!(
