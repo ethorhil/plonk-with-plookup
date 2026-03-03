@@ -3,6 +3,9 @@ name = "zk_vm_th"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+vm-legacy-no-lookups = []
+
 [dependencies]
 plonk_with_plookup = { package = "plonk-rs", path = "vendor/plonk-with-plookup" }
 

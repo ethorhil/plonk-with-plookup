@@ -5,7 +5,7 @@ pub const REG_COUNT: usize = 4;
 pub const PROG_LEN: usize = 4;
 pub const MEM_SIZE: usize = 16;
 
-pub(crate) const OP_COUNT: usize = 11;
+pub(crate) const OP_COUNT: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
@@ -21,6 +21,7 @@ pub enum Op {
     Mov = 8,
     LoadM = 9,
     StoreM = 10,
+    Halt = 11,
 }
 
 impl Op {
@@ -130,6 +131,7 @@ pub(crate) struct ExecutionTrace {
     pub(crate) regs: Vec<[Fr; REG_COUNT]>,
     pub(crate) pcs: Vec<usize>,
     pub(crate) mems: Vec<[Fr; MEM_SIZE]>,
+    pub(crate) halted: Vec<Fr>,
 }
 
 pub(crate) fn validate_program(program: &[Instr]) {
@@ -150,7 +152,7 @@ pub(crate) fn validate_instruction(instr: &Instr, program_len: usize) {
         Op::Add | Op::Mul | Op::IsZero | Op::LoadImm | Op::Mov | Op::LoadM => {
             assert!(instr.dst < REG_COUNT, "dst register index out of range");
         }
-        Op::StoreM | Op::AssertEq | Op::Nop => {}
+        Op::StoreM | Op::AssertEq | Op::Nop | Op::Halt => {}
         Op::Cjmp | Op::Jmp => {
             assert!(instr.dst < program_len, "jump target out of program range");
         }
@@ -202,87 +204,97 @@ pub(crate) fn execute(program: &[Instr], x: Fr, max_steps: usize) -> ExecutionTr
     let mut regs = [x, Fr::from(1), Fr::from(0), Fr::from(0)];
     let mut mem = [Fr::from(0); MEM_SIZE];
     let mut pc = 0usize;
+    let mut halted = Fr::from(0);
 
     let mut regs_trace = Vec::with_capacity(max_steps + 1);
     let mut pc_trace = Vec::with_capacity(max_steps + 1);
     let mut mem_trace = Vec::with_capacity(max_steps + 1);
+    let mut halted_trace = Vec::with_capacity(max_steps + 1);
     regs_trace.push(regs);
     pc_trace.push(pc);
     mem_trace.push(mem);
+    halted_trace.push(halted);
 
     for _ in 0..max_steps {
-        let instr = program[pc];
-        let fallthrough_pc = (pc + 1) % program_len;
-        match instr.op {
-            Op::Add => {
-                let src1 = src1_register_index(instr.src1);
-                regs[instr.dst] = regs[instr.src0] + regs[src1];
-                pc = fallthrough_pc;
-            }
-            Op::Mul => {
-                let src1 = src1_register_index(instr.src1);
-                regs[instr.dst] = regs[instr.src0] * regs[src1];
-                pc = fallthrough_pc;
-            }
-            Op::Nop => {
-                pc = fallthrough_pc;
-            }
-            Op::Cjmp => {
-                if regs[instr.src0] == Fr::from(1) {
-                    pc = instr.dst;
-                } else {
+        if halted == Fr::from(0) {
+            let instr = program[pc];
+            let fallthrough_pc = (pc + 1) % program_len;
+            match instr.op {
+                Op::Add => {
+                    let src1 = src1_register_index(instr.src1);
+                    regs[instr.dst] = regs[instr.src0] + regs[src1];
                     pc = fallthrough_pc;
                 }
-            }
-            Op::IsZero => {
-                regs[instr.dst] = if regs[instr.src0] == Fr::from(0) {
-                    Fr::from(1)
-                } else {
-                    Fr::from(0)
-                };
-                pc = fallthrough_pc;
-            }
-            Op::LoadImm => {
-                regs[instr.dst] = Fr::from(instr.src1);
-                pc = fallthrough_pc;
-            }
-            Op::AssertEq => {
-                let src1 = src1_register_index(instr.src1);
-                assert_eq!(
-                    regs[instr.src0], regs[src1],
-                    "AssertEq failed at pc {pc}: r{} != r{}",
-                    instr.src0, src1
-                );
-                pc = fallthrough_pc;
-            }
-            Op::Jmp => {
-                pc = instr.dst;
-            }
-            Op::Mov => {
-                regs[instr.dst] = regs[instr.src0];
-                pc = fallthrough_pc;
-            }
-            Op::LoadM => {
-                let addr = mem_address_index(regs[instr.src0]);
-                regs[instr.dst] = mem[addr];
-                pc = fallthrough_pc;
-            }
-            Op::StoreM => {
-                let src1 = src1_register_index(instr.src1);
-                let addr = mem_address_index(regs[instr.src0]);
-                mem[addr] = regs[src1];
-                pc = fallthrough_pc;
+                Op::Mul => {
+                    let src1 = src1_register_index(instr.src1);
+                    regs[instr.dst] = regs[instr.src0] * regs[src1];
+                    pc = fallthrough_pc;
+                }
+                Op::Nop => {
+                    pc = fallthrough_pc;
+                }
+                Op::Cjmp => {
+                    if regs[instr.src0] == Fr::from(1) {
+                        pc = instr.dst;
+                    } else {
+                        pc = fallthrough_pc;
+                    }
+                }
+                Op::IsZero => {
+                    regs[instr.dst] = if regs[instr.src0] == Fr::from(0) {
+                        Fr::from(1)
+                    } else {
+                        Fr::from(0)
+                    };
+                    pc = fallthrough_pc;
+                }
+                Op::LoadImm => {
+                    regs[instr.dst] = Fr::from(instr.src1);
+                    pc = fallthrough_pc;
+                }
+                Op::AssertEq => {
+                    let src1 = src1_register_index(instr.src1);
+                    assert_eq!(
+                        regs[instr.src0], regs[src1],
+                        "AssertEq failed at pc {pc}: r{} != r{}",
+                        instr.src0, src1
+                    );
+                    pc = fallthrough_pc;
+                }
+                Op::Jmp => {
+                    pc = instr.dst;
+                }
+                Op::Mov => {
+                    regs[instr.dst] = regs[instr.src0];
+                    pc = fallthrough_pc;
+                }
+                Op::LoadM => {
+                    let addr = mem_address_index(regs[instr.src0]);
+                    regs[instr.dst] = mem[addr];
+                    pc = fallthrough_pc;
+                }
+                Op::StoreM => {
+                    let src1 = src1_register_index(instr.src1);
+                    let addr = mem_address_index(regs[instr.src0]);
+                    mem[addr] = regs[src1];
+                    pc = fallthrough_pc;
+                }
+                Op::Halt => {
+                    halted = Fr::from(1);
+                }
             }
         }
 
         regs_trace.push(regs);
         pc_trace.push(pc);
         mem_trace.push(mem);
+        halted_trace.push(halted);
     }
 
     ExecutionTrace {
         regs: regs_trace,
         pcs: pc_trace,
         mems: mem_trace,
+        halted: halted_trace,
     }
 }

@@ -80,6 +80,7 @@ enum PendingInstr {
         src0: usize,
         target: Target,
     },
+    Halt,
 }
 
 #[derive(Debug, Clone)]
@@ -191,6 +192,10 @@ pub fn parse_program(src: &str) -> Result<Vec<Instr>, DslError> {
                     target: parse_target(tokens[2]),
                 }
             }
+            "HALT" => {
+                require_arity(&tokens, 1, line_no)?;
+                PendingInstr::Halt
+            }
             _ => {
                 return Err(DslError::new(
                     line_no,
@@ -278,6 +283,12 @@ pub fn parse_program(src: &str) -> Result<Vec<Instr>, DslError> {
                 op: Op::Cjmp,
                 dst: resolve_target(target, line, &labels, program_len)?,
                 src0,
+                src1: 0,
+            },
+            PendingInstr::Halt => Instr {
+                op: Op::Halt,
+                dst: 0,
+                src0: 0,
                 src1: 0,
             },
         };

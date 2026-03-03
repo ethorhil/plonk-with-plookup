@@ -112,6 +112,25 @@ impl PlonkBuilder {
         );
     }
 
+    pub(crate) fn lookup_empty(
+        &mut self,
+        a_label: &'static str,
+        a_val: Fr,
+        b_label: &'static str,
+        b_val: Fr,
+        c_label: &'static str,
+        c_val: Fr,
+    ) {
+        self.circuit
+            .add_constraint_with_lookup(a_label, Operation::Empty, b_label, c_label);
+        self.witness_a.push(a_val);
+        self.witness_b.push(b_val);
+        self.witness_c.push(c_val);
+        self.record_wire(a_label, a_val);
+        self.record_wire(b_label, b_val);
+        self.record_wire(c_label, c_val);
+    }
+
     pub(crate) fn boolean(&mut self, bit: &'static str, bit_value: Fr) {
         self.push_row(
             bit,

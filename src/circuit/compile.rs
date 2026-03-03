@@ -3,22 +3,83 @@ use super::constraints::{
     enforce_sum_one_n, one_hot4, one_hot_n, one_hot_n_with_labels, select_4, select_n, Bit, Bit4,
     BitN,
 };
-use super::labels::{leak, make_mem_labels, make_pc_labels, make_reg_labels};
+use super::labels::{leak, make_halt_labels, make_mem_labels, make_pc_labels, make_reg_labels};
 use super::plonk_builder::PlonkBuilder;
 use crate::vm::{
     execute, mem_address_index, op_is_jump, op_is_memory, op_uses_src1_register,
     op_writes_register, src1_register_index, usize_to_i32, validate_program, ExecutionTrace, Instr,
     Op, MEM_SIZE, OP_COUNT, REG_COUNT,
 };
-use crate::BuiltZkvm;
+use crate::{BuiltZkvm, VmPublicIo};
 use ark_ff::Field;
 use ark_test_curves::bls12_381::Fr;
+
+const LOOKUPS_ENABLED: bool = !cfg!(feature = "vm-legacy-no-lookups");
+const TAG_OPCODE: i32 = 10_000;
+const TAG_REG: i32 = 10_001;
+const TAG_ADDR: i32 = 10_002;
+const TAG_INSTR1_BASE: i32 = 20_000;
+const TAG_INSTR2_BASE: i32 = 40_000;
+
+pub(crate) enum StatementMode {
+    LegacyExpectedR2 {
+        expected_r2: i32,
+    },
+    V2 {
+        public_x: i32,
+        expected_r2: i32,
+        must_halt: bool,
+    },
+}
+
+#[derive(Clone)]
+struct LookupTags {
+    opcode: (&'static str, Fr),
+    reg: (&'static str, Fr),
+    addr: (&'static str, Fr),
+    instr1_labels: Vec<&'static str>,
+    instr1_values: Vec<Fr>,
+    instr2_labels: Vec<&'static str>,
+    instr2_values: Vec<Fr>,
+}
 
 pub(crate) fn build_zkvm_instance(
     program: &[Instr],
     x: i64,
     expected_r2: i32,
     max_steps: usize,
+) -> BuiltZkvm {
+    build_zkvm_instance_with_mode(
+        program,
+        x,
+        max_steps,
+        StatementMode::LegacyExpectedR2 { expected_r2 },
+    )
+}
+
+pub(crate) fn build_zkvm_instance_v2(
+    program: &[Instr],
+    witness_x: i64,
+    public: VmPublicIo,
+    max_steps: usize,
+) -> BuiltZkvm {
+    build_zkvm_instance_with_mode(
+        program,
+        witness_x,
+        max_steps,
+        StatementMode::V2 {
+            public_x: public.x,
+            expected_r2: public.expected_r2,
+            must_halt: public.must_halt,
+        },
+    )
+}
+
+fn build_zkvm_instance_with_mode(
+    program: &[Instr],
+    witness_x: i64,
+    max_steps: usize,
+    mode: StatementMode,
 ) -> BuiltZkvm {
     validate_program(program);
     let program_len = program.len();
@@ -28,18 +89,43 @@ pub(crate) fn build_zkvm_instance(
         "program length must fit into i32"
     );
 
-    let x_i32: i32 = x.try_into().expect("x must fit in i32 for this toy VM");
-    let x_fr = Fr::from(x_i32);
-    let expected_r2_fr = Fr::from(expected_r2);
+    let witness_x_i32: i32 = witness_x
+        .try_into()
+        .expect("witness_x must fit in i32 for this toy VM");
+    let witness_x_fr = Fr::from(witness_x_i32);
+    let (public_x_i32, expected_r2_i32, must_halt) = match mode {
+        StatementMode::LegacyExpectedR2 { expected_r2 } => (None, expected_r2, false),
+        StatementMode::V2 {
+            public_x,
+            expected_r2,
+            must_halt,
+        } => (Some(public_x), expected_r2, must_halt),
+    };
+    let expected_r2_fr = Fr::from(expected_r2_i32);
+    if let Some(public_x) = public_x_i32 {
+        assert_eq!(
+            witness_x_i32, public_x,
+            "witness_x must equal public x in v2 statement mode"
+        );
+    }
 
-    let trace = execute(program, x_fr, max_steps);
+    let trace = execute(program, witness_x_fr, max_steps);
     assert_eq!(trace.regs.len(), max_steps + 1);
     assert_eq!(trace.pcs.len(), max_steps + 1);
     assert_eq!(trace.mems.len(), max_steps + 1);
+    assert_eq!(trace.halted.len(), max_steps + 1);
+    if must_halt {
+        assert_eq!(
+            trace.halted[max_steps],
+            Fr::from(1),
+            "must_halt=true but execution did not halt within max_steps"
+        );
+    }
 
     let reg_labels = make_reg_labels(max_steps);
     let pc_labels = make_pc_labels(max_steps, program_len);
     let mem_labels = make_mem_labels(max_steps);
+    let halt_labels = make_halt_labels(max_steps);
 
     let mut builder = PlonkBuilder::new();
 
@@ -48,14 +134,31 @@ pub(crate) fn build_zkvm_instance(
         OP_COUNT.saturating_sub(1),
     );
     let const_labels = add_constants(&mut builder, max_index_const);
+    let lookup_tags = if LOOKUPS_ENABLED {
+        Some(add_lookup_tags(&mut builder, program_len))
+    } else {
+        None
+    };
 
     let program_public = add_program_public_inputs(&mut builder, program);
+    let pi_r0_label: &'static str = "pi_r0";
     let out_pub_label: &'static str = "pi_out_r2";
+    let pi_must_halt_label: &'static str = "pi_must_halt";
+    if let Some(public_x) = public_x_i32 {
+        builder.public_input(pi_r0_label, Fr::from(public_x));
+    }
     builder.public_input(out_pub_label, expected_r2_fr);
+    if public_x_i32.is_some() {
+        builder.public_input(
+            pi_must_halt_label,
+            if must_halt { Fr::from(1) } else { Fr::from(0) },
+        );
+    }
 
     builder.const_i32(reg_labels[0][1], 1);
     builder.const_i32(reg_labels[0][2], 0);
     builder.const_i32(reg_labels[0][3], 0);
+    builder.const_i32(halt_labels[0], 0);
     for addr in 0..MEM_SIZE {
         builder.const_i32(mem_labels[0][addr], 0);
     }
@@ -75,6 +178,17 @@ pub(crate) fn build_zkvm_instance(
             &reg_labels,
             &pc_labels,
             &mem_labels,
+            &halt_labels,
+            lookup_tags.as_ref(),
+        );
+    }
+
+    if let Some(public_x) = public_x_i32 {
+        builder.equal(
+            reg_labels[0][0],
+            trace.regs[0][0],
+            pi_r0_label,
+            Fr::from(public_x),
         );
     }
 
@@ -83,17 +197,44 @@ pub(crate) fn build_zkvm_instance(
     let final_r2_val = trace.regs[max_steps][2];
     builder.equal(final_r2_label, final_r2_val, out_pub_label, expected_r2_fr);
 
+    if public_x_i32.is_some() {
+        let must_halt_value = if must_halt { Fr::from(1) } else { Fr::from(0) };
+        builder.boolean(pi_must_halt_label, must_halt_value);
+        let final_halted_label = halt_labels[max_steps];
+        let final_halted_val = trace.halted[max_steps];
+        let neg_final_halted_label = leak("neg_final_halted".to_string());
+        let one_minus_final_halted_label = leak("one_minus_final_halted".to_string());
+        let must_halt_gate_label = leak("must_halt_gate".to_string());
+        let neg_final_halted = builder.mul(
+            final_halted_label,
+            final_halted_val,
+            "minus_one",
+            Fr::from(-1),
+            neg_final_halted_label,
+        );
+        let one_minus_final_halted = builder.add(
+            "one",
+            Fr::from(1),
+            neg_final_halted_label,
+            neg_final_halted,
+            one_minus_final_halted_label,
+        );
+        let must_halt_gate = builder.mul(
+            pi_must_halt_label,
+            must_halt_value,
+            one_minus_final_halted_label,
+            one_minus_final_halted,
+            must_halt_gate_label,
+        );
+        builder.assert_zero(must_halt_gate_label, must_halt_gate);
+    }
+
     while !builder.circuit.len().is_power_of_two() {
         builder.empty();
     }
 
     let n = builder.circuit.len();
-    {
-        let table = builder.circuit.get_mut_table();
-        for _ in 0..n {
-            table.insert(Fr::from(0), Fr::from(0), Fr::from(0));
-        }
-    }
+    populate_lookup_table(&mut builder.circuit, program, n);
 
     let mut witness = Vec::with_capacity(3 * n);
     witness.extend_from_slice(&builder.witness_a);
@@ -125,25 +266,52 @@ fn process_step(
     reg_labels: &[[&'static str; REG_COUNT]],
     pc_labels: &[Vec<&'static str>],
     mem_labels: &[[&'static str; MEM_SIZE]],
+    halt_labels: &[&'static str],
+    lookup_tags: Option<&LookupTags>,
 ) {
     let regs_old = trace.regs[step];
     let regs_next_expected = trace.regs[step + 1];
     let mem_old = trace.mems[step];
     let mem_next_expected = trace.mems[step + 1];
+    let halted_old = trace.halted[step];
+    let halted_next_expected = trace.halted[step + 1];
     let pc_idx = trace.pcs[step];
     let pc_next_expected = trace.pcs[step + 1];
     let instr = program[pc_idx];
+
+    let halted_old_label = halt_labels[step];
+    builder.boolean(halted_old_label, halted_old);
+    let neg_halted_old = builder.mul(
+        halted_old_label,
+        halted_old,
+        "minus_one",
+        Fr::from(-1),
+        leak(format!("neg_halted_s{step}")),
+    );
+    let active = (
+        leak(format!("active_s{step}")),
+        builder.add(
+            "one",
+            Fr::from(1),
+            leak(format!("neg_halted_s{step}")),
+            neg_halted_old,
+            leak(format!("active_s{step}")),
+        ),
+    );
+    builder.boolean(active.0, active.1);
 
     let decoded = constrain_fetch_decode(
         builder,
         step,
         instr,
         regs_old,
+        active,
         pc_idx,
         program.len(),
         program_public,
         const_labels,
         &pc_labels[step],
+        lookup_tags,
     );
     let operands = select_operands(
         builder,
@@ -154,8 +322,9 @@ fn process_step(
         mem_labels[step],
         mem_old,
         const_labels,
+        lookup_tags,
     );
-    let computation = compose_results_and_checks(builder, step, &decoded, operands);
+    let computation = compose_results_and_checks(builder, step, &decoded, operands, active);
 
     apply_register_transition(
         builder,
@@ -176,7 +345,7 @@ fn process_step(
         mem_old,
         mem_next_expected,
         computation.src1_reg_val,
-        decoded.flags.storem,
+        decoded.store_enable,
         &decoded.addr_bits,
     );
     apply_pc_transition(
@@ -185,10 +354,33 @@ fn process_step(
         program.len(),
         &decoded.pc_bits,
         &decoded.dst_pc_bits,
-        computation.do_jump,
-        computation.one_minus_do_jump,
+        computation.do_jump_raw,
+        computation.one_minus_do_jump_raw,
+        active,
+        (halted_old_label, halted_old),
+        decoded.flags.halt,
         &pc_labels[step + 1],
         pc_next_expected,
+    );
+
+    let halt_trigger = builder.mul(
+        active.0,
+        active.1,
+        decoded.flags.halt.0,
+        decoded.flags.halt.1,
+        leak(format!("halt_trigger_s{step}")),
+    );
+    let halted_next = builder.add(
+        halted_old_label,
+        halted_old,
+        leak(format!("halt_trigger_s{step}")),
+        halt_trigger,
+        halt_labels[step + 1],
+    );
+    builder.boolean(halt_labels[step + 1], halted_next);
+    assert_eq!(
+        halted_next, halted_next_expected,
+        "halt transition mismatch at step {step}"
     );
 }
 
@@ -212,6 +404,163 @@ fn add_constants(builder: &mut PlonkBuilder, max_index_const: usize) -> Vec<&'st
     }
     builder.const_i32("minus_one", -1);
     const_labels
+}
+
+fn add_lookup_tags(builder: &mut PlonkBuilder, program_len: usize) -> LookupTags {
+    let opcode_label = "lookup_tag_opcode";
+    let reg_label = "lookup_tag_reg";
+    let addr_label = "lookup_tag_addr";
+    builder.const_i32(opcode_label, TAG_OPCODE);
+    builder.const_i32(reg_label, TAG_REG);
+    builder.const_i32(addr_label, TAG_ADDR);
+
+    let mut instr1_labels = Vec::with_capacity(program_len);
+    let mut instr1_values = Vec::with_capacity(program_len);
+    let mut instr2_labels = Vec::with_capacity(program_len);
+    let mut instr2_values = Vec::with_capacity(program_len);
+
+    for pc in 0..program_len {
+        let tag1 = tag_with_pc(TAG_INSTR1_BASE, pc);
+        let tag2 = tag_with_pc(TAG_INSTR2_BASE, pc);
+        let label1 = leak(format!("lookup_tag_instr1_{pc}"));
+        let label2 = leak(format!("lookup_tag_instr2_{pc}"));
+        builder.const_i32(label1, tag1);
+        builder.const_i32(label2, tag2);
+        instr1_labels.push(label1);
+        instr1_values.push(Fr::from(tag1));
+        instr2_labels.push(label2);
+        instr2_values.push(Fr::from(tag2));
+    }
+
+    LookupTags {
+        opcode: (opcode_label, Fr::from(TAG_OPCODE)),
+        reg: (reg_label, Fr::from(TAG_REG)),
+        addr: (addr_label, Fr::from(TAG_ADDR)),
+        instr1_labels,
+        instr1_values,
+        instr2_labels,
+        instr2_values,
+    }
+}
+
+fn tag_with_pc(base: i32, pc: usize) -> i32 {
+    let pc_i32 = usize_to_i32(pc, "program counter must fit i32");
+    base.checked_add(pc_i32).expect("lookup tag overflow")
+}
+
+fn populate_lookup_table(
+    circuit: &mut plonk_with_plookup::circuit::Circuit<'static>,
+    program: &[Instr],
+    n: usize,
+) {
+    let table = circuit.get_mut_table();
+    if LOOKUPS_ENABLED {
+        for opcode in 0..OP_COUNT {
+            table.insert(
+                Fr::from(TAG_OPCODE),
+                Fr::from(usize_to_i32(opcode, "opcode index must fit i32")),
+                Fr::from(0),
+            );
+        }
+        for register in 0..REG_COUNT {
+            table.insert(
+                Fr::from(TAG_REG),
+                Fr::from(usize_to_i32(register, "register index must fit i32")),
+                Fr::from(0),
+            );
+        }
+        for addr in 0..MEM_SIZE {
+            table.insert(
+                Fr::from(TAG_ADDR),
+                Fr::from(usize_to_i32(addr, "address index must fit i32")),
+                Fr::from(0),
+            );
+        }
+
+        for (pc, instr) in program.iter().copied().enumerate() {
+            let dst_i32 = usize_to_i32(instr.dst, "dst must fit i32");
+            let src0_i32 = usize_to_i32(instr.src0, "src0 must fit i32");
+            let pack_dst_src0 = dst_i32
+                .checked_add(
+                    usize_to_i32(REG_COUNT, "REG_COUNT must fit i32")
+                        .checked_mul(src0_i32)
+                        .expect("pack multiplication overflow"),
+                )
+                .expect("pack addition overflow");
+            table.insert(
+                Fr::from(tag_with_pc(TAG_INSTR1_BASE, pc)),
+                Fr::from(instr.op.code()),
+                Fr::from(pack_dst_src0),
+            );
+            table.insert(
+                Fr::from(tag_with_pc(TAG_INSTR2_BASE, pc)),
+                Fr::from(pack_dst_src0),
+                Fr::from(instr.src1),
+            );
+        }
+
+        let neutral = (Fr::from(TAG_OPCODE), Fr::from(0), Fr::from(0));
+        assert!(
+            table.len() <= n,
+            "lookup table has more rows ({}) than circuit size ({n})",
+            table.len()
+        );
+        while table.len() < n {
+            table.insert(neutral.0, neutral.1, neutral.2);
+        }
+    } else {
+        while table.len() < n {
+            table.insert(Fr::from(0), Fr::from(0), Fr::from(0));
+        }
+    }
+
+    assert_eq!(table.len(), n);
+}
+
+fn blend_lookup_query_with_gate(
+    builder: &mut PlonkBuilder,
+    step: usize,
+    prefix: &str,
+    real: Bit,
+    gate: Bit,
+    neutral: Bit,
+) -> Bit {
+    let gated_real = builder.mul(
+        gate.0,
+        gate.1,
+        real.0,
+        real.1,
+        leak(format!("{prefix}_gated_real_s{step}")),
+    );
+    let neg_gate = builder.mul(
+        gate.0,
+        gate.1,
+        "minus_one",
+        Fr::from(-1),
+        leak(format!("{prefix}_neg_gate_s{step}")),
+    );
+    let one_minus_gate = builder.add(
+        "one",
+        Fr::from(1),
+        leak(format!("{prefix}_neg_gate_s{step}")),
+        neg_gate,
+        leak(format!("{prefix}_one_minus_gate_s{step}")),
+    );
+    let neutral_term = builder.mul(
+        leak(format!("{prefix}_one_minus_gate_s{step}")),
+        one_minus_gate,
+        neutral.0,
+        neutral.1,
+        leak(format!("{prefix}_neutral_term_s{step}")),
+    );
+    let blended = builder.add(
+        leak(format!("{prefix}_gated_real_s{step}")),
+        gated_real,
+        leak(format!("{prefix}_neutral_term_s{step}")),
+        neutral_term,
+        leak(format!("{prefix}_blended_s{step}")),
+    );
+    (leak(format!("{prefix}_blended_s{step}")), blended)
 }
 
 #[derive(Default)]
@@ -278,6 +627,7 @@ struct OpFlags {
     mov: Bit,
     loadm: Bit,
     storem: Bit,
+    halt: Bit,
 }
 
 impl OpFlags {
@@ -294,6 +644,7 @@ impl OpFlags {
             mov: bits[Op::Mov as usize],
             loadm: bits[Op::LoadM as usize],
             storem: bits[Op::StoreM as usize],
+            halt: bits[Op::Halt as usize],
         }
     }
 }
@@ -308,6 +659,7 @@ struct DecodedStep {
     addr_bits: BitN,
     write_enable: Bit,
     mem_op: Bit,
+    store_enable: Bit,
     flags: OpFlags,
 }
 
@@ -316,11 +668,13 @@ fn constrain_fetch_decode(
     step: usize,
     instr: Instr,
     regs_old: [Fr; REG_COUNT],
+    active: Bit,
     pc_idx: usize,
     program_len: usize,
     program_public: &ProgramPublicInputs,
     const_labels: &[&'static str],
     pc_labels_step: &[&'static str],
+    lookup_tags: Option<&LookupTags>,
 ) -> DecodedStep {
     let pc_bits = one_hot_n_with_labels(pc_labels_step, pc_idx);
     enforce_sum_one_n(
@@ -393,7 +747,7 @@ fn constrain_fetch_decode(
         0
     };
     let jump_target_index = if op_is_jump(instr.op) { instr.dst } else { 0 };
-    let addr_index = if op_is_memory(instr.op) {
+    let addr_index = if op_is_memory(instr.op) && active.1 == Fr::from(1) {
         mem_address_index(regs_old[instr.src0])
     } else {
         0
@@ -417,6 +771,7 @@ fn constrain_fetch_decode(
     let write_tmp2_label = leak(format!("write_tmp2_s{step}"));
     let write_tmp3_label = leak(format!("write_tmp3_s{step}"));
     let write_tmp4_label = leak(format!("write_tmp4_s{step}"));
+    let write_enable_raw_label = leak(format!("write_enable_raw_s{step}"));
     let write_enable_label = leak(format!("write_enable_s{step}"));
     let write_tmp1 = builder.add(
         flags.add.0,
@@ -446,34 +801,67 @@ fn constrain_fetch_decode(
         flags.mov.1,
         write_tmp4_label,
     );
-    let write_enable = builder.add(
+    let write_enable_raw = builder.add(
         write_tmp4_label,
         write_tmp4,
         flags.loadm.0,
         flags.loadm.1,
+        write_enable_raw_label,
+    );
+    let write_enable = builder.mul(
+        active.0,
+        active.1,
+        write_enable_raw_label,
+        write_enable_raw,
         write_enable_label,
     );
     builder.boolean(write_enable_label, write_enable);
 
+    let jump_enable_raw_label = leak(format!("jump_enable_raw_s{step}"));
     let jump_enable_label = leak(format!("jump_enable_s{step}"));
-    let jump_enable = builder.add(
+    let jump_enable_raw = builder.add(
         flags.cjmp.0,
         flags.cjmp.1,
         flags.jmp.0,
         flags.jmp.1,
+        jump_enable_raw_label,
+    );
+    let jump_enable = builder.mul(
+        active.0,
+        active.1,
+        jump_enable_raw_label,
+        jump_enable_raw,
         jump_enable_label,
     );
     builder.boolean(jump_enable_label, jump_enable);
 
+    let mem_op_raw_label = leak(format!("mem_op_raw_s{step}"));
     let mem_op_label = leak(format!("mem_op_s{step}"));
-    let mem_op = builder.add(
+    let mem_op_raw = builder.add(
         flags.loadm.0,
         flags.loadm.1,
         flags.storem.0,
         flags.storem.1,
+        mem_op_raw_label,
+    );
+    let mem_op = builder.mul(
+        active.0,
+        active.1,
+        mem_op_raw_label,
+        mem_op_raw,
         mem_op_label,
     );
     builder.boolean(mem_op_label, mem_op);
+
+    let store_enable_label = leak(format!("store_enable_s{step}"));
+    let store_enable = builder.mul(
+        active.0,
+        active.1,
+        flags.storem.0,
+        flags.storem.1,
+        store_enable_label,
+    );
+    builder.boolean(store_enable_label, store_enable);
 
     enforce_index_bits_gated(
         builder,
@@ -495,6 +883,7 @@ fn constrain_fetch_decode(
     );
     let src1_reg_use_tmp_label = leak(format!("src1_reg_use_tmp_s{step}"));
     let src1_reg_use_tmp2_label = leak(format!("src1_reg_use_tmp2_s{step}"));
+    let src1_reg_use_raw_label = leak(format!("src1_reg_use_raw_s{step}"));
     let src1_reg_use_label = leak(format!("src1_reg_use_s{step}"));
     let src1_reg_use_tmp = builder.add(
         flags.add.0,
@@ -510,11 +899,18 @@ fn constrain_fetch_decode(
         flags.asserteq.1,
         src1_reg_use_tmp2_label,
     );
-    let src1_reg_use = builder.add(
+    let src1_reg_use_raw = builder.add(
         src1_reg_use_tmp2_label,
         src1_reg_use_tmp2,
         flags.storem.0,
         flags.storem.1,
+        src1_reg_use_raw_label,
+    );
+    let src1_reg_use = builder.mul(
+        active.0,
+        active.1,
+        src1_reg_use_raw_label,
+        src1_reg_use_raw,
         src1_reg_use_label,
     );
     enforce_index_bits_gated(
@@ -538,6 +934,108 @@ fn constrain_fetch_decode(
         jump_enable,
         const_labels,
     );
+
+    if let Some(tags) = lookup_tags {
+        builder.lookup_empty(
+            tags.opcode.0,
+            tags.opcode.1,
+            fetched_op.0,
+            fetched_op.1,
+            "zero",
+            Fr::from(0),
+        );
+
+        builder.lookup_empty(
+            tags.reg.0,
+            tags.reg.1,
+            fetched_src0.0,
+            fetched_src0.1,
+            "zero",
+            Fr::from(0),
+        );
+
+        let blended_dst = blend_lookup_query_with_gate(
+            builder,
+            step,
+            "dst_lookup",
+            fetched_dst,
+            (write_enable_label, write_enable),
+            ("zero", Fr::from(0)),
+        );
+        builder.lookup_empty(
+            tags.reg.0,
+            tags.reg.1,
+            blended_dst.0,
+            blended_dst.1,
+            "zero",
+            Fr::from(0),
+        );
+
+        let blended_src1 = blend_lookup_query_with_gate(
+            builder,
+            step,
+            "src1_lookup",
+            fetched_src1,
+            (src1_reg_use_label, src1_reg_use),
+            ("zero", Fr::from(0)),
+        );
+        builder.lookup_empty(
+            tags.reg.0,
+            tags.reg.1,
+            blended_src1.0,
+            blended_src1.1,
+            "zero",
+            Fr::from(0),
+        );
+
+        let instr1_tag = select_n(
+            builder,
+            step,
+            "lookup_instr1_tag",
+            &pc_bits,
+            &tags.instr1_labels,
+            &tags.instr1_values,
+        );
+        let instr2_tag = select_n(
+            builder,
+            step,
+            "lookup_instr2_tag",
+            &pc_bits,
+            &tags.instr2_labels,
+            &tags.instr2_values,
+        );
+        let src0_x_reg_count = builder.mul(
+            fetched_src0.0,
+            fetched_src0.1,
+            "four",
+            Fr::from(usize_to_i32(REG_COUNT, "REG_COUNT must fit i32")),
+            leak(format!("lookup_src0_x_reg_count_s{step}")),
+        );
+        let pack_dst_src0 = builder.add(
+            fetched_dst.0,
+            fetched_dst.1,
+            leak(format!("lookup_src0_x_reg_count_s{step}")),
+            src0_x_reg_count,
+            leak(format!("lookup_pack_dst_src0_s{step}")),
+        );
+        builder.lookup_empty(
+            instr1_tag.0,
+            instr1_tag.1,
+            fetched_op.0,
+            fetched_op.1,
+            leak(format!("lookup_pack_dst_src0_s{step}")),
+            pack_dst_src0,
+        );
+        builder.lookup_empty(
+            instr2_tag.0,
+            instr2_tag.1,
+            leak(format!("lookup_pack_dst_src0_s{step}")),
+            pack_dst_src0,
+            fetched_src1.0,
+            fetched_src1.1,
+        );
+    }
+
     DecodedStep {
         pc_bits,
         fetched_src1,
@@ -548,6 +1046,7 @@ fn constrain_fetch_decode(
         addr_bits,
         write_enable: (write_enable_label, write_enable),
         mem_op: (mem_op_label, mem_op),
+        store_enable: (store_enable_label, store_enable),
         flags,
     }
 }
@@ -568,6 +1067,7 @@ fn select_operands(
     mem_labels_step: [&'static str; MEM_SIZE],
     mem_old: [Fr; MEM_SIZE],
     const_labels: &[&'static str],
+    lookup_tags: Option<&LookupTags>,
 ) -> SelectedOperands {
     let src0_val = select_4(
         builder,
@@ -596,6 +1096,24 @@ fn select_operands(
         decoded.mem_op.1,
         const_labels,
     );
+    if let Some(tags) = lookup_tags {
+        let blended_addr = blend_lookup_query_with_gate(
+            builder,
+            step,
+            "addr_lookup",
+            src0_val,
+            decoded.mem_op,
+            ("zero", Fr::from(0)),
+        );
+        builder.lookup_empty(
+            tags.addr.0,
+            tags.addr.1,
+            blended_addr.0,
+            blended_addr.1,
+            "zero",
+            Fr::from(0),
+        );
+    }
 
     let mem_src_labels = mem_labels_step.to_vec();
     let mem_src_values = mem_old.to_vec();
@@ -619,8 +1137,8 @@ fn select_operands(
 struct StepComputation {
     res: Bit,
     src1_reg_val: Bit,
-    do_jump: Bit,
-    one_minus_do_jump: Bit,
+    do_jump_raw: Bit,
+    one_minus_do_jump_raw: Bit,
 }
 
 fn compose_results_and_checks(
@@ -628,6 +1146,7 @@ fn compose_results_and_checks(
     step: usize,
     decoded: &DecodedStep,
     operands: SelectedOperands,
+    active: Bit,
 ) -> StepComputation {
     let iszero_z_label = leak(format!("iszero_z_s{step}"));
     let iszero_z_val = if operands.src0_val.1 == Fr::from(0) {
@@ -700,9 +1219,16 @@ fn compose_results_and_checks(
         neg_src1_assert,
         leak(format!("assert_diff_s{step}")),
     );
-    let gated_assert_diff = builder.mul(
+    let asserteq_gate = builder.mul(
+        active.0,
+        active.1,
         decoded.flags.asserteq.0,
         decoded.flags.asserteq.1,
+        leak(format!("asserteq_gate_s{step}")),
+    );
+    let gated_assert_diff = builder.mul(
+        leak(format!("asserteq_gate_s{step}")),
+        asserteq_gate,
         leak(format!("assert_diff_s{step}")),
         assert_diff,
         leak(format!("gated_assert_diff_s{step}")),
@@ -812,9 +1338,16 @@ fn compose_results_and_checks(
         neg_cond,
         leak(format!("cond_bool_poly_s{step}")),
     );
-    let gated_cond_check = builder.mul(
+    let cjmp_gate = builder.mul(
+        active.0,
+        active.1,
         decoded.flags.cjmp.0,
         decoded.flags.cjmp.1,
+        leak(format!("cjmp_gate_s{step}")),
+    );
+    let gated_cond_check = builder.mul(
+        leak(format!("cjmp_gate_s{step}")),
+        cjmp_gate,
         leak(format!("cond_bool_poly_s{step}")),
         cond_is_bool_poly,
         leak(format!("gated_cond_bool_s{step}")),
@@ -828,35 +1361,35 @@ fn compose_results_and_checks(
         operands.src0_val.1,
         leak(format!("do_jump_cjmp_s{step}")),
     );
-    let do_jump = builder.add(
+    let do_jump_raw = builder.add(
         leak(format!("do_jump_cjmp_s{step}")),
         do_jump_cjmp,
         decoded.flags.jmp.0,
         decoded.flags.jmp.1,
-        leak(format!("do_jump_s{step}")),
+        leak(format!("do_jump_raw_s{step}")),
     );
     let neg_do_jump = builder.mul(
-        leak(format!("do_jump_s{step}")),
-        do_jump,
+        leak(format!("do_jump_raw_s{step}")),
+        do_jump_raw,
         "minus_one",
         Fr::from(-1),
-        leak(format!("neg_do_jump_s{step}")),
+        leak(format!("neg_do_jump_raw_s{step}")),
     );
-    let one_minus_do_jump = builder.add(
+    let one_minus_do_jump_raw = builder.add(
         "one",
         Fr::from(1),
-        leak(format!("neg_do_jump_s{step}")),
+        leak(format!("neg_do_jump_raw_s{step}")),
         neg_do_jump,
-        leak(format!("one_minus_do_jump_s{step}")),
+        leak(format!("one_minus_do_jump_raw_s{step}")),
     );
 
     StepComputation {
         res: (leak(format!("res_s{step}")), res),
         src1_reg_val: operands.src1_reg_val,
-        do_jump: (leak(format!("do_jump_s{step}")), do_jump),
-        one_minus_do_jump: (
-            leak(format!("one_minus_do_jump_s{step}")),
-            one_minus_do_jump,
+        do_jump_raw: (leak(format!("do_jump_raw_s{step}")), do_jump_raw),
+        one_minus_do_jump_raw: (
+            leak(format!("one_minus_do_jump_raw_s{step}")),
+            one_minus_do_jump_raw,
         ),
     }
 }
@@ -988,35 +1521,105 @@ fn apply_pc_transition(
     program_len: usize,
     pc_bits: &BitN,
     dst_pc_bits: &BitN,
-    do_jump: Bit,
-    one_minus_do_jump: Bit,
+    do_jump_raw: Bit,
+    one_minus_do_jump_raw: Bit,
+    active: Bit,
+    halted_old: Bit,
+    halt_flag: Bit,
     pc_labels_next: &[&'static str],
     pc_next_expected: usize,
 ) {
+    let neg_halt_flag = builder.mul(
+        halt_flag.0,
+        halt_flag.1,
+        "minus_one",
+        Fr::from(-1),
+        leak(format!("neg_halt_flag_s{step}")),
+    );
+    let one_minus_halt_flag = builder.add(
+        "one",
+        Fr::from(1),
+        leak(format!("neg_halt_flag_s{step}")),
+        neg_halt_flag,
+        leak(format!("one_minus_halt_flag_s{step}")),
+    );
+    let active_non_halt = builder.mul(
+        active.0,
+        active.1,
+        leak(format!("one_minus_halt_flag_s{step}")),
+        one_minus_halt_flag,
+        leak(format!("active_non_halt_s{step}")),
+    );
+    let active_halt = builder.mul(
+        active.0,
+        active.1,
+        halt_flag.0,
+        halt_flag.1,
+        leak(format!("active_halt_s{step}")),
+    );
+    let hold_enable = builder.add(
+        halted_old.0,
+        halted_old.1,
+        leak(format!("active_halt_s{step}")),
+        active_halt,
+        leak(format!("hold_enable_s{step}")),
+    );
+    let active_do_jump = builder.mul(
+        leak(format!("active_non_halt_s{step}")),
+        active_non_halt,
+        do_jump_raw.0,
+        do_jump_raw.1,
+        leak(format!("active_do_jump_s{step}")),
+    );
+    let active_fallthrough = builder.mul(
+        leak(format!("active_non_halt_s{step}")),
+        active_non_halt,
+        one_minus_do_jump_raw.0,
+        one_minus_do_jump_raw.1,
+        leak(format!("active_fallthrough_s{step}")),
+    );
+
     let mut pc_next_bits: BitN = Vec::with_capacity(program_len);
     for slot in 0..program_len {
         let normal_slot = (slot + program_len - 1) % program_len;
         let normal_bit_label = pc_bits[normal_slot].0;
         let normal_bit_val = pc_bits[normal_slot].1;
+        let hold_bit_label = pc_bits[slot].0;
+        let hold_bit_val = pc_bits[slot].1;
+
+        let hold_term = builder.mul(
+            leak(format!("hold_enable_s{step}")),
+            hold_enable,
+            hold_bit_label,
+            hold_bit_val,
+            leak(format!("pc_hold_term_s{step}_{slot}")),
+        );
 
         let jump_term = builder.mul(
-            do_jump.0,
-            do_jump.1,
+            leak(format!("active_do_jump_s{step}")),
+            active_do_jump,
             dst_pc_bits[slot].0,
             dst_pc_bits[slot].1,
             leak(format!("pc_jump_term_s{step}_{slot}")),
         );
         let fallthrough_term = builder.mul(
-            one_minus_do_jump.0,
-            one_minus_do_jump.1,
+            leak(format!("active_fallthrough_s{step}")),
+            active_fallthrough,
             normal_bit_label,
             normal_bit_val,
             leak(format!("pc_fall_term_s{step}_{slot}")),
         );
-        let next_label = pc_labels_next[slot];
-        let next_val = builder.add(
+        let hold_plus_jump = builder.add(
+            leak(format!("pc_hold_term_s{step}_{slot}")),
+            hold_term,
             leak(format!("pc_jump_term_s{step}_{slot}")),
             jump_term,
+            leak(format!("pc_hold_jump_s{step}_{slot}")),
+        );
+        let next_label = pc_labels_next[slot];
+        let next_val = builder.add(
+            leak(format!("pc_hold_jump_s{step}_{slot}")),
+            hold_plus_jump,
             leak(format!("pc_fall_term_s{step}_{slot}")),
             fallthrough_term,
             next_label,

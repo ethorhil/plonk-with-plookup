@@ -29,6 +29,12 @@ pub(crate) fn make_mem_labels(max_steps: usize) -> Vec<[&'static str; MEM_SIZE]>
         .collect()
 }
 
+pub(crate) fn make_halt_labels(max_steps: usize) -> Vec<&'static str> {
+    (0..=max_steps)
+        .map(|step| leak(format!("halt_s{step}")))
+        .collect()
+}
+
 pub(crate) fn leak(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
 }

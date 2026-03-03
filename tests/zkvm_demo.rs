@@ -3,6 +3,16 @@ use plonk_with_plookup::prover::{prover_algo, Proof};
 use plonk_with_plookup::setup::Setup;
 use plonk_with_plookup::verifier::verifier_algo;
 
+fn lookups_enabled() -> bool {
+    !cfg!(feature = "vm-legacy-no-lookups")
+}
+
+fn has_lookup_rows(instance: &zk_vm_th::BuiltZkvm) -> bool {
+    instance.circuit.get_gates_matrix()[5]
+        .iter()
+        .any(|value| *value == Fr::from(1))
+}
+
 fn prove_with_fresh_setup(instance: zk_vm_th::BuiltZkvm) -> (Proof, usize, Vec<Fr>, Setup) {
     let mut circuit = instance.circuit;
     let n = circuit.len();
@@ -97,6 +107,35 @@ fn ram_program() -> zk_vm_th::Program {
         zk_vm_th::Instr {
             op: zk_vm_th::Op::Jmp,
             dst: 6,
+            src0: 0,
+            src1: 0,
+        },
+    ]
+}
+
+fn halt_program() -> zk_vm_th::Program {
+    vec![
+        zk_vm_th::Instr {
+            op: zk_vm_th::Op::LoadImm,
+            dst: 2,
+            src0: 0,
+            src1: 5,
+        },
+        zk_vm_th::Instr {
+            op: zk_vm_th::Op::Halt,
+            dst: 0,
+            src0: 0,
+            src1: 0,
+        },
+        zk_vm_th::Instr {
+            op: zk_vm_th::Op::LoadImm,
+            dst: 2,
+            src0: 0,
+            src1: 99,
+        },
+        zk_vm_th::Instr {
+            op: zk_vm_th::Op::Jmp,
+            dst: 3,
             src0: 0,
             src1: 0,
         },
@@ -230,6 +269,57 @@ fn zkvm_public_inputs_match_program_encoding() {
     ];
 
     assert_eq!(instance.public_inputs, expected);
+}
+
+#[test]
+fn zkvm_lookup_default_parity_matches_feature_flag() {
+    let demo = zk_vm_th::build_demo_instance(3);
+    let complex_program = zk_vm_th::complex_program();
+    let complex = zk_vm_th::build_instance(&complex_program, 3, 20);
+    assert_eq!(has_lookup_rows(&demo), lookups_enabled());
+    assert_eq!(has_lookup_rows(&complex), lookups_enabled());
+}
+
+#[test]
+fn zkvm_v2_public_inputs_include_r0_output_and_must_halt() {
+    let program = halt_program();
+    let instance = zk_vm_th::build_instance_with_steps_v2(
+        &program,
+        3,
+        zk_vm_th::VmPublicIo {
+            x: 3,
+            expected_r2: 5,
+            must_halt: true,
+        },
+        6,
+    );
+
+    let base = program.len() * 4;
+    assert_eq!(instance.public_inputs.len(), base + 3);
+    assert_eq!(instance.public_inputs[base], Fr::from(3));
+    assert_eq!(instance.public_inputs[base + 1], Fr::from(5));
+    assert_eq!(instance.public_inputs[base + 2], Fr::from(1));
+}
+
+#[test]
+#[should_panic]
+fn zkvm_v2_rejects_must_halt_when_program_does_not_halt() {
+    let program: zk_vm_th::Program = vec![zk_vm_th::Instr {
+        op: zk_vm_th::Op::Jmp,
+        dst: 0,
+        src0: 0,
+        src1: 0,
+    }];
+    let _ = zk_vm_th::build_instance_with_steps_v2(
+        &program,
+        3,
+        zk_vm_th::VmPublicIo {
+            x: 3,
+            expected_r2: 0,
+            must_halt: true,
+        },
+        5,
+    );
 }
 
 #[test]
